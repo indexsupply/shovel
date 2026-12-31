@@ -198,7 +198,7 @@ func (e Error) Error() string {
 type NumHash struct {
 	sync.Mutex
 	err      error
-	once     sync.Once
+	once     sync.Once // guarded by Mutex, including Do and reset
 	maxreads int
 	nreads   int
 	Num      eth.Uint64 `json:"number"`
@@ -328,6 +328,10 @@ func (c *Client) httpPoll(ctx context.Context, url string) {
 			c.lcache.error(fmt.Errorf("rpc=%s %w", tag, hresp.Error))
 			return
 		}
+		if hresp.Header == nil {
+			c.lcache.error(errMissingLatest)
+			return
+		}
 		slog.DebugContext(ctx, "http poll",
 			"n", hresp.Number,
 			"h", fmt.Sprintf("%.4x", hresp.Hash),
@@ -336,6 +340,8 @@ func (c *Client) httpPoll(ctx context.Context, url string) {
 	}
 }
 
+var errMissingLatest = errors.New("rpc=eth_getBlockByNumber/latest missing header")
+
 // Returns the latest block number/hash greater than n.
 // If n is lower than the cached block number,
 // returns the cached value; otherwise, fetches the
@@ -343,19 +349,24 @@ func (c *Client) httpPoll(ctx context.Context, url string) {
 // with the cached block number, not on time/LRU methods.
 //
 // When n is 0, Latest always fetches the latest block
-// rather than using the cached value,
-// bypassing the caching mechanism.
+// rather than using the cached value, without starting a background poller.
 func (c *Client) Latest(ctx context.Context, url string, n uint64) (uint64, []byte, error) {
-	c.lcache.once.Do(func() {
-		switch {
-		case len(c.wsurl) > 0:
-			slog.DebugContext(ctx, "jrpc2 ws listening")
-			go c.wsListen(context.Background())
-		default:
-			slog.DebugContext(ctx, "jrpc2 http polling")
-			go c.httpPoll(context.Background(), url)
-		}
-	})
+	// Diagnostic callers discard their client after one uncached lookup.
+	// A background poller would retain each client and keep issuing RPCs.
+	if n > 0 {
+		c.lcache.Lock()
+		c.lcache.once.Do(func() {
+			switch {
+			case len(c.wsurl) > 0:
+				slog.DebugContext(ctx, "jrpc2 ws listening")
+				go c.wsListen(context.Background())
+			default:
+				slog.DebugContext(ctx, "jrpc2 http polling")
+				go c.httpPoll(context.Background(), url)
+			}
+		})
+		c.lcache.Unlock()
+	}
 	if n, h, ok := c.lcache.get(ctx, n); ok {
 		return n, h, nil
 	}
@@ -373,6 +384,9 @@ func (c *Client) Latest(ctx context.Context, url string, n uint64) (uint64, []by
 	if hresp.Error.Exists() {
 		const tag = "eth_getBlockByNumber/latest"
 		return 0, nil, fmt.Errorf("rpc=%s %w", tag, hresp.Error)
+	}
+	if hresp.Header == nil {
+		return 0, nil, errMissingLatest
 	}
 	slog.DebugContext(ctx, "http-get-latest",
 		"n", hresp.Number,
